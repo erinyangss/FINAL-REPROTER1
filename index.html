@@ -1,0 +1,309 @@
+<!doctype html>
+<html lang="zh-Hant">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>岩石影像辨識</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#f3f5ef;color:#202b25;font:17px/1.55 system-ui,sans-serif}main{max-width:890px;margin:auto;padding:48px 22px}h1{font-size:clamp(2.2rem,7vw,4rem);line-height:1.1;margin:0 0 12px}h2{margin-top:0;font-size:1.3rem}p{margin:.6rem 0;color:#47574d}.grid{display:grid;grid-template-columns:1fr 1fr;gap:16px;margin:28px 0}section{background:white;border:1px solid #d4ded2;border-radius:16px;padding:20px}input{width:100%;margin:8px 0;font:inherit}img{width:100%;max-height:320px;object-fit:contain;border-radius:10px;background:#e6ebe1;margin-top:10px}button{border:0;border-radius:8px;background:#245842;color:white;font:inherit;padding:10px 18px;margin-top:12px;cursor:pointer}button:disabled{opacity:.55;cursor:default}meter{width:100%;height:20px;accent-color:#245842}summary{cursor:pointer}output{display:block;font-weight:700;margin-bottom:14px}small{display:block;color:#47574d}a{color:#245842}@media(max-width:640px){.grid{grid-template-columns:1fr}}
+select{display:block;width:100%;padding:.55rem;margin:.3rem 0 1rem;font:inherit;background:white;border:1px solid #a8b7aa;border-radius:8px}.table-wrap{overflow:auto}table{width:100%;border-collapse:collapse;font-size:.94rem}th,td{text-align:left;padding:.55rem;border-bottom:1px solid #d4ded2;white-space:nowrap}#reflection{line-height:1.8}.actions{display:flex;flex-wrap:wrap;gap:.6rem}#compare{background:white;color:#245842;border:1px solid #245842}#compare-help{margin-top:.45rem}#live-view{margin-top:1.5rem}#live-view table{margin-top:.6rem}.live-reflection{margin-top:1.15rem}.live-reflection select{max-width:20rem}#live-reflection{margin-bottom:0}</style>
+<main>
+<header><h1>岩石影像辨識</h1><p>選擇 DNN 或 CNN，辨識岩石和樹木。兩個模型載入後，選一張照片就會更新即時比較與 Reflection。也可單獨使用其中一個模型。</p></header>
+<div class="grid">
+<section><h2>上傳照片</h2><label for="model">辨識模型</label><select id="model"><option value="dnn">DNN · 全連接網路</option><option value="cnn" selected>CNN · 卷積網路</option></select><label for="photo">照片檔案</label><input id="photo" type="file" accept="image/*"><img id="preview" hidden alt="上傳照片預覽"><div class="actions"><button id="predict" disabled>開始辨識</button><button id="compare" type="button" disabled>即時比較 DNN 與 CNN</button></div><small id="compare-help" role="status"></small></section>
+<section><h2>辨識結果</h2><output id="status" role="status">正在尋找模型…</output>
+<div id="result" hidden>
+<label for="rock">岩石 <span id="rockPct"></span></label><meter id="rock" min="0" max="1"></meter>
+<label for="tree">非岩石（樹木） <span id="treePct"></span></label><meter id="tree" min="0" max="1"></meter>
+</div>
+<details><summary>手動載入模型</summary><label for="weights">Colab 匯出的 DNN 或 CNN 模型 JSON</label><input id="weights" type="file" accept=".json,application/json"><small>部署時把模型檔放在此網頁旁，即可自動載入。</small></details>
+</section>
+</div>
+<section id="live-view" hidden>
+<h2>即時比較與 Reflection</h2>
+<p id="live-summary" role="status"></p>
+<div class="table-wrap"><table>
+<thead><tr><th scope="col">模型</th><th scope="col">預測</th><th scope="col">岩石機率</th><th scope="col">樹木機率</th></tr></thead>
+<tbody id="live-comparison"></tbody>
+</table></div>
+<div class="live-reflection">
+<label for="actual">照片的實際類別（選填）</label>
+<select id="actual"><option value="">尚未確認</option><option value="rock">岩石</option><option value="tree">非岩石（樹木）</option></select>
+<p id="live-reflection" role="status"></p>
+</div>
+</section>
+<section>
+<h2>驗證集比較與 Reflection</h2>
+<p id="reflection-status" role="status">等待 Colab 的驗證結果。</p>
+<div id="reflection-view" hidden>
+<div class="table-wrap"><table>
+<thead><tr><th>模型</th><th>驗證準確率</th><th>驗證 BCE</th><th>岩石 → 樹木</th><th>樹木 → 岩石</th></tr></thead>
+<tbody id="comparison"></tbody>
+</table></div>
+<p id="reflection"></p>
+</div>
+<details><summary>手動載入 Reflection</summary><label for="reflection-file">Colab 匯出的 rock-tree-reflection.json</label><input id="reflection-file" type="file" accept=".json,application/json"></details>
+</section>
+<p><a href="rock-tree-platform-colab.ipynb" download>下載 Colab 訓練與匯出筆記本</a></p>
+</main>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script>
+const el = id => document.getElementById(id);
+const models = new Map();
+const selected = () => el("model").value;
+let livePredictions = [];
+let photo, previewUrl, photoRevision = 0, modelRevision = 0, revision = 0, busy = false;
+const cnnArchitecture = [
+  [[3,3,3,16],[16]], [[3,3,16,32],[32]], [[3,3,32,64],[64]],
+  [[64,64],[64]], [[64,1],[1]]
+];
+function sync() {
+  const missing = ["dnn", "cnn"].filter(name => !models.has(name));
+  el("predict").disabled = !models.has(selected()) || !photo || busy;
+  el("compare").disabled = missing.length > 0 || !photo || busy;
+  el("compare-help").textContent = missing.length
+    ? "即時比較需要先載入 " + missing.map(name => name.toUpperCase()).join(" 和 ") + "。"
+    : photo ? "" : "選一張照片後就能即時比較。";
+}
+function status() {
+  const name = selected().toUpperCase();
+  el("status").textContent = models.has(selected())
+    ? name + (photo ? " 已就緒，可以開始辨識。" : " 已載入，請選擇照片。")
+    : "尚未載入 " + name + "。可選擇 Colab 匯出的模型檔。";
+  sync();
+}
+function decode(values) {
+  if (Array.isArray(values)) return values;
+  const bytes = Uint8Array.from(atob(values), character => character.charCodeAt(0));
+  if (bytes.length % 4) throw new Error("模型權重格式錯誤。");
+  const view = new DataView(bytes.buffer);
+  return Float32Array.from({length: bytes.length / 4}, (_, i) => view.getFloat32(i * 4, true));
+}
+function loadModel(data, expected, selectLoaded = false) {
+  if (!window.tf) throw new Error("無法載入 TensorFlow.js，請確認網路連線。");
+  const kind = {"rock-tree-dnn-v1": "dnn", "rock-tree-cnn-v1": "cnn"}[data?.format];
+  if (!kind || (expected && expected !== kind) || !Number.isInteger(data.size) ||
+      data.size < 4 || data.size > 128) throw new Error("模型檔格式不相容。");
+  const architecture = kind === "cnn" ? cnnArchitecture : [
+    [[data.size * data.size * 3,128],[128]], [[128,64],[64]],
+    [[64,32],[32]], [[32,1],[1]]
+  ];
+  if (data.weights?.length !== architecture.length) throw new Error("模型層數不符。");
+  const layers = tf.tidy(() => architecture.map((pair, i) => pair.map((shape, j) => {
+    const values = decode(data.weights[i][j]);
+    if (values.length !== shape.reduce((a,b) => a*b,1) || !values.every(Number.isFinite)) {
+      throw new Error("模型權重格式錯誤。");
+    }
+    return tf.tensor(values, shape);
+  })));
+  models.get(kind)?.layers.flat().forEach(tensor => tensor.dispose());
+  models.set(kind, {size: data.size, layers});
+  revision++;
+  el("live-view").hidden = true;
+  sync();
+  if (selectLoaded) el("model").value = kind;
+  if (kind === selected()) {
+    el("result").hidden = true;
+    status();
+  }
+}
+el("model").addEventListener("change", () => {
+  revision++;
+  el("result").hidden = true;
+  status();
+});
+el("weights").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  const id = ++modelRevision;
+  revision++;
+  try {
+    const model = JSON.parse(await file.text());
+    if (id === modelRevision) loadModel(model, null, true);
+  }
+  catch (error) { el("status").textContent = error.message; }
+});
+el("photo").addEventListener("change", async event => {
+  const id = ++photoRevision;
+  revision++;
+  if (previewUrl) URL.revokeObjectURL(previewUrl);
+  previewUrl = null;
+  photo = null;
+  livePredictions = [];
+  el("actual").value = "";
+  el("live-reflection").textContent = "";
+  el("preview").hidden = el("result").hidden = el("live-view").hidden = true;
+  sync();
+  const file = event.target.files[0];
+  if (!file) return;
+  const url = URL.createObjectURL(file);
+  try {
+    const image = new Image();
+    image.src = url;
+    await image.decode();
+    if (id !== photoRevision) return;
+    photo = image;
+    previewUrl = url;
+    el("preview").src = url;
+    el("preview").hidden = false;
+    status();
+    if (models.has("dnn") && models.has("cnn")) await runPrediction(true);
+  } catch {
+    if (id === photoRevision) el("status").textContent = "無法讀取照片，請改用 JPG 或 PNG。";
+  } finally { if (previewUrl !== url) URL.revokeObjectURL(url); sync(); }
+});
+function predictTree(kind) {
+  const {size, layers} = models.get(kind);
+  const canvas = document.createElement("canvas");
+  canvas.width = canvas.height = size;
+  canvas.getContext("2d").drawImage(photo, 0, 0, size, size);
+  return tf.tidy(() => {
+    let x = tf.browser.fromPixels(canvas).toFloat().div(255).expandDims(0);
+    let dense;
+    if (kind === "cnn") {
+      for (let i = 0; i < 3; i++) {
+        const [kernel, bias] = layers[i];
+        x = tf.conv2d(x, kernel, 1, "same").add(bias).relu();
+        if (i < 2) x = tf.maxPool(x, 2, 2, "valid");
+      }
+      x = x.mean([1,2]);
+      dense = layers.slice(3);
+    } else {
+      x = x.reshape([1, size * size * 3]);
+      dense = layers;
+    }
+    for (const [kernel, bias] of dense.slice(0, -1)) x = x.matMul(kernel).add(bias).relu();
+    const [kernel, bias] = dense.at(-1);
+    return x.matMul(kernel).add(bias).sigmoid().dataSync()[0];
+  });
+}
+const percentage = value => (value * 100).toFixed(1) + "%";
+const category = tree => tree >= 0.5 ? "非岩石（樹木）" : "岩石";
+
+function renderSingle(kind, tree) {
+  for (const [label, value] of [["rock", 1 - tree], ["tree", tree]]) {
+    el(label).value = value;
+    el(label + "Pct").textContent = percentage(value);
+  }
+  el("status").textContent = kind.toUpperCase() + "：" + category(tree);
+  el("result").hidden = false;
+}
+
+function updateLiveReflection() {
+  if (livePredictions.length !== 2) return;
+  const [[, dnn], [, cnn]] = livePredictions;
+  const actual = el("actual").value;
+  const difference = Math.abs((dnn - cnn) * 100).toFixed(1);
+  const confidence = `兩個模型給出的樹木機率相差 ${difference} 個百分點。`;
+  let feedback = "選填實際類別後，就能確認這張照片是哪個模型判對。";
+  if (actual) {
+    const correct = livePredictions
+      .filter(([, tree]) => (tree >= 0.5 ? "tree" : "rock") === actual)
+      .map(([kind]) => kind.toUpperCase());
+    feedback = correct.length === 2 ? "依你選的實際類別，DNN 和 CNN 都判對。"
+      : correct.length === 1 ? `依你選的實際類別，${correct[0]} 判對。`
+      : "依你選的實際類別，DNN 和 CNN 都判錯。";
+  }
+  el("live-reflection").textContent = confidence + feedback;
+}
+el("actual").addEventListener("change", updateLiveReflection);
+
+function renderLive(predictions) {
+  livePredictions = predictions;
+  const rows = predictions.map(([kind, tree]) => {
+    const row = document.createElement("tr");
+    for (const value of [kind.toUpperCase(), category(tree), percentage(1 - tree), percentage(tree)]) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    return row;
+  });
+  el("live-comparison").replaceChildren(...rows);
+  const dnn = category(predictions[0][1]);
+  const cnn = category(predictions[1][1]);
+  el("live-summary").textContent = dnn === cnn
+    ? "兩個模型均判為" + dnn + "。"
+    : "兩個模型的判斷不同。DNN 判為" + dnn + "，CNN 判為" + cnn + "。需知道照片的實際類別，才能確認哪個模型判對。";
+  updateLiveReflection();
+  el("live-view").hidden = false;
+  el("status").textContent = "即時比較與 Reflection 已更新。";
+}
+
+async function runPrediction(compare) {
+  const kinds = compare ? ["dnn", "cnn"] : [selected()];
+  if (busy || !photo || kinds.some(kind => !models.has(kind))) return;
+  busy = true;
+  sync();
+  el("result").hidden = true;
+  if (compare) el("live-view").hidden = true;
+  el("status").textContent = compare ? "正在用兩個模型辨識…" : "辨識中…";
+  const id = revision;
+  try {
+    await new Promise(resolve => requestAnimationFrame(resolve));
+    if (id !== revision) {
+      if (el("status").textContent.includes("辨識…") || el("status").textContent === "辨識中…") status();
+      return;
+    }
+    const predictions = kinds.map(kind => [kind, predictTree(kind)]);
+    if (compare) renderLive(predictions);
+    else renderSingle(...predictions[0]);
+  } catch (error) {
+    el("status").textContent = "辨識失敗：" + error.message;
+  } finally {
+    busy = false;
+    sync();
+  }
+}
+el("predict").addEventListener("click", () => runPrediction(false));
+el("compare").addEventListener("click", () => runPrediction(true));
+
+function showReflection(data) {
+  if (data?.format !== "rock-tree-reflection-v1" || typeof data.text !== "string") {
+    throw new Error("請選擇 Colab 匯出的 Reflection 檔。");
+  }
+  const rows = ["dnn", "cnn"].map(name => {
+    const stats = data.models?.[name];
+    const matrix = stats?.confusion_matrix;
+    if (!Number.isFinite(stats?.accuracy) || !Number.isFinite(stats?.loss) ||
+        matrix?.length !== 2 || !matrix.every(row => row.length === 2 && row.every(Number.isInteger))) {
+      throw new Error("Reflection 裡的比較數據格式錯誤。");
+    }
+    const row = document.createElement("tr");
+    for (const value of [name.toUpperCase(), (stats.accuracy * 100).toFixed(1) + "%",
+         stats.loss.toFixed(4), matrix[0][1], matrix[1][0]]) {
+      const cell = document.createElement("td");
+      cell.textContent = value;
+      row.append(cell);
+    }
+    return row;
+  });
+  el("comparison").replaceChildren(...rows);
+  el("reflection").textContent = data.text;
+  el("reflection-status").hidden = true;
+  el("reflection-view").hidden = false;
+}
+el("reflection-file").addEventListener("change", async event => {
+  const file = event.target.files[0];
+  if (!file) return;
+  try { showReflection(JSON.parse(await file.text())); }
+  catch (error) {
+    el("reflection-status").hidden = false;
+    el("reflection-status").textContent = error.message;
+  }
+});
+async function fetchJson(path) {
+  const response = await fetch("./" + path);
+  if (!response.ok) throw new Error(path + " 尚未放在網頁旁。");
+  return response.json();
+}
+status();
+if (location.protocol !== "file:") {
+  for (const name of ["dnn", "cnn"]) {
+    fetchJson("rock-tree-" + name + ".json").then(data => {
+      if (!models.has(name)) loadModel(data, name);
+    }).catch(() => {});
+  }
+  fetchJson("rock-tree-reflection.json").then(showReflection).catch(() => {});
+}
+</script>
+</html>
